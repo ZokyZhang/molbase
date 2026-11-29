@@ -12,6 +12,7 @@ MolBase 飞轮反馈桥接模块 (flywheel_bridge.py)
 - 依赖外部模块：orchestrator (orc), store。
 """
 
+import json
 import time
 
 # 常量定义
@@ -122,3 +123,21 @@ def feedback_bridge(orc, entry_id, action, session_id, source) -> dict:
         return {"ok": True, "bridged": False}
     except Exception:
         return {"ok": True, "bridged": False}
+
+
+def count_confirmed_assets(store) -> int:
+    """统计被强反馈确认为资产的条目数（confirmed 标记为真）。"""
+    try:
+        cur = store._conn.cursor()
+        cur.execute("SELECT meta FROM entries WHERE meta LIKE '%confirmed%'")
+        count = 0
+        for row in cur.fetchall():
+            try:
+                meta = json.loads(row[0])
+                if isinstance(meta, dict) and meta.get("confirmed") is True:
+                    count += 1
+            except (ValueError, TypeError):
+                continue
+        return count
+    except Exception:
+        return 0

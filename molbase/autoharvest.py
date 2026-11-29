@@ -254,6 +254,12 @@ def harvest_one(orc: Any, ledger: SessionLedger, session_id: str, source: str = 
     if not session_id:
         return {"ok": False, "reason": "empty_session_id"}
 
+    # 观测埋点：每次进入回写处理都计数（无论后续 already/success/fail），用独立 api 名不污染历史口径
+    try:
+        orc.record_api_call("harvest_run")
+    except Exception:
+        pass
+
     # 幂等检查 1: 是否已 harvested
     if ledger.already_harvested(session_id):
         ledger.mark(session_id, "harvested")

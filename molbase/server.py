@@ -43,7 +43,7 @@ from .config import COMPACT_ENABLED, SANITIZE_ENABLED, SERVER_AUTH_TOKEN, SERVER
 from .orchestrator import Orchestrator, QueryResponse, QueryResult
 from .sanitize import sanitize_text
 from .autoharvest import AUTO_HARVEST_ENABLED, AUTO_HARVEST_SCAN_SEC, AUTO_HARVEST_IDLE_SEC, AUTO_HARVEST_BATCH, SessionLedger, harvest_one, harvest_loop
-from .flywheel_bridge import feedback_bridge
+from .flywheel_bridge import feedback_bridge, count_confirmed_assets
 
 # 监控大屏页面路径（随包分发，服务启动后一步到位直接托管）
 _DASHBOARD_PATH = Path(__file__).resolve().parent / "dashboard.html"
@@ -177,7 +177,12 @@ class KBRequestHandler(BaseHTTPRequestHandler):
             include_test = qs.get("include_test", "0") in ("1", "true", "yes", "on")
             return self._ok(self.orc.metrics_stats(include_test=include_test))
         if path == "/overview":
-            return self._ok(self.orc.overview())
+            data = self.orc.overview()
+            try:
+                data.setdefault("flywheel", {}).setdefault("feedback", {})["confirmed_assets"] = count_confirmed_assets(self.orc.store)
+            except Exception:
+                pass
+            return self._ok(data)
         if path == "/gaps":
             limit = int(qs.get("limit", "20"))
             return self._ok({"gaps": self.orc.store.abstain_gaps(limit=limit)})
