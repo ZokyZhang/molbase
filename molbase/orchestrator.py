@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -174,9 +175,131 @@ class IngestResult:
     """一次知识摄入的判定结果（写入冲突四态，质量底线输入闸门）。"""
 
     entry_id: str
-    state: str = "new"        # new | merge | duplicate | conflict | pinned
+    state: str = "new"        # new | merge | duplicate | conflict | pinned | rejected
     against_id: str = ""      # 与之冲突/重复的已有条目（duplicate/conflict/pinned 时非空）
     reason: str = ""          # 判定原因（可解释，便于审计）
+
+
+def sanitize_text(text: str) -> str:
+    """
+    入库前的编码清洗（零成本，纯字符串操作）。
+
+    为什么必须有这一步：曾有一批文档是 UTF-16LE 被当 UTF-8 读入的乱码，
+    每个字符后面都跟着一个 \\x00。这些条目在 SQLite 里 `length()` 会在首个 NUL 处截断
+    （18 万字的正文，SQL 侧只看见 3 个字符），但 Python 侧照常读全量，
+    于是「治理脚本以为干净、检索侧却全是噪声」，两边永远对不上账。
+
+    处理：去掉全部 NUL 与控制字符（保留 \\n \\t），去 BOM，压缩连续空行。
+    清洗是幂等的：对干净文本调用不会改变内容。
+    """
+    if not text:
+        return ""
+    # 去 BOM：U+FEFF 出现在开头时是 BOM，出现在中间时是零宽不换行空格，一并去掉
+    text = text.replace("\ufeff", "")
+    # 去 NUL 与除 \n \t \r 外的 C0/C1 控制字符
+    text = "".join(
+        ch for ch in text
+        if ch in "\n\t" or (ord(ch) >= 0x20 and not (0x7F <= ord(ch) <= 0x9F))
+    )
+    # 连续 3 个以上换行压成 2 个（markdown 段落间隔）
+    while "\n\n\n" in text:
+        text = text.replace("\n\n\n", "\n\n")
+    return text
+
+
+def split_long_text(text: str, title: str, max_chars: int) -> list[tuple[str, str]]:
+    """
+    把超长正文切成多条 (子标题, 子正文)，每条不超过 max_chars。
+
+    切分策略（由粗到细，尽量不破坏语义单元）：
+    1. 先按二级标题（## / ###）切小节；
+    2. 小节仍超长时，按空行分段贪心装箱；
+    3. 单段本身就超长时，按句号/换行硬切。
+    返回长度 1 时表示无需切分（内容未超阈值）。
+    """
+    if len(text) <= max_chars:
+        return [(title, text)]
+
+    # 第 1 层：按 markdown 标题切小节（保留标题行作为子标题）
+    sections: list[tuple[str, str]] = []
+    cur_head, cur_buf = title, []
+    for line in text.splitlines():
+        if line.startswith("## ") or line.startswith("### "):
+            if cur_buf:
+                sections.append((cur_head, "\n".join(cur_buf)))
+            cur_head, cur_buf = line.lstrip("#").strip(), [line]
+        else:
+            cur_buf.append(line)
+    if cur_buf:
+        sections.append((cur_head, "\n".join(cur_buf)))
+
+    # 第 2 层：小节装箱 —— 相邻短小节装进同一条，直到接近 max_chars。
+    # 不做「一节一条」：一篇 6000 字报告有 20 个小节，一节一条会变成 20 个
+    # 300~600 字碎片条目，一次检索返回 5 条全是同一文档的不同片段，白烧 token。
+    out: list[tuple[str, str]] = []
+    buf, buf_head = "", title
+
+    def flush() -> None:
+        nonlocal buf
+        if buf:
+            out.append((buf_head, buf))
+            buf = ""
+
+    for head, body in sections:
+        if len(body) <= max_chars:
+            if buf and len(buf) + len(body) + 2 > max_chars:
+                flush()
+            if not buf:
+                buf_head = head
+            buf = (buf + "\n\n" + body) if buf else body
+            continue
+        # 本节本身超长：先冲掉已装箱内容，再单独拆本节
+        flush()
+        sec_buf = ""
+        for para in body.split("\n\n"):
+            # 第 3 层：单段超长 -> 按句末/换行硬切
+            while len(para) > max_chars:
+                cut = para.rfind("。", 0, max_chars)
+                if cut < max_chars // 2:
+                    cut = para.rfind("\n", 0, max_chars)
+                if cut < max_chars // 2:
+                    cut = max_chars
+                if sec_buf:
+                    out.append((head, sec_buf))
+                    sec_buf = ""
+                out.append((head, para[:cut + 1]))
+                para = para[cut + 1:]
+            if sec_buf and len(sec_buf) + len(para) + 2 > max_chars:
+                out.append((head, sec_buf))
+                sec_buf = para
+            else:
+                sec_buf = (sec_buf + "\n\n" + para) if sec_buf else para
+        if sec_buf:
+            out.append((head, sec_buf))
+    flush()
+
+    # 收尾合并：文档首个「## 」之前的导语往往只有标题行（几十字），
+    # 单独成条会变成一个无信息碎片条目，占掉召回名额。并入相邻节。
+    #
+    # 合并允许 10% 溢出（soft）：硬切剩下的尾巴可能只有十几字，
+    # 独立成条是无信息碎片，拼进上一条只让上一条从 198 变 218。
+    # 两害相权取溢出——上限是「装箱目标」，不是必须一刀不差的物理约束。
+    soft = int(max_chars * 1.1)
+    merged: list[tuple[str, str]] = []
+    for idx, (head, body) in enumerate(out):
+        if len(body.strip()) >= 50:
+            merged.append((head, body))
+            continue
+        if merged and len(merged[-1][1]) + len(body) + 2 <= soft:
+            prev_head, prev_body = merged[-1]
+            merged[-1] = (prev_head, prev_body + "\n\n" + body)
+        elif idx + 1 < len(out) and len(body) + len(out[idx + 1][1]) + 2 <= soft:
+            next_head, next_body = out[idx + 1]
+            out[idx + 1] = (next_head, body + "\n\n" + next_body)
+        else:
+            # 前后都装不下（两侧都已接近上限）：只能独立保留，不丢内容
+            merged.append((head, body))
+    return merged or [(title, text)]
 
 
 @dataclass
@@ -1835,6 +1958,17 @@ class Orchestrator:
         供调用方按状态决定后续动作（如冲突转人工裁决）。
         """
         meta = meta or {}
+        # 0. 编码清洗（输入侧第一道，零成本）：去掉 NUL / BOM / 控制字符。
+        #    这类脏数据在 SQLite 里会被 length() 截断，SQL 侧看不见、检索侧全是噪声，
+        #    是「治理脚本以为干净、召回却糟糕」的根因之一。详见 sanitize_text()。
+        content = sanitize_text(content)
+        title = (title or "").strip()
+        # 0b. 空内容拒收：清洗后没正文的条目进库只会占 top_k 名额
+        if not content.strip():
+            self.store.record_ingest(entry_id, "rejected", title)
+            return IngestResult(
+                entry_id=entry_id, state="rejected", reason="正文为空（清洗后无有效字符）",
+            )
         existing = self.store.get(entry_id)
 
         # 1. pinned：人工固定的事实禁止被覆盖
@@ -2385,39 +2519,112 @@ class Orchestrator:
             return False  # 缺来源信息，保守不判冲突
         return source != existing.source
 
-    def ingest_knowledge_dir(self, knowledge_dir: Path | str) -> int:
+    def ingest_knowledge_dir(
+        self,
+        knowledge_dir: Path | str,
+        id_prefix: str = "kb::",
+        split_chars: int = 0,
+        min_chars: int = 0,
+    ) -> int:
         """
-        批量摄入知识目录下的 markdown 文件，返回摄入条数。
+        批量摄入知识目录下的 markdown 文件，返回实际写入的**条目数**。
 
-        - 标题：取文件首个 `#` 一级标题；无标题时用文件名（去扩展名）。
-        - entry_id：`kb::<文件名>`（唯一、可复现）。
-        - source：记录文件路径，便于追溯。
-        - 全部 upsert 后统一重建一次索引（避免逐条 rebuild 的低效）。
+        参数:
+            knowledge_dir: 待摄入目录（递归扫描 *.md）。
+            id_prefix:    entry_id 前缀。多源入库时用它区分来源，
+                          避免「knowledge_repo/报告.md」与「reports/报告.md」互相覆盖。
+            split_chars:  单条正文上限（字）。>0 时超长文档按小节切成多条
+                          `<前缀><文件名>#<序号>`；0 表示不切分（保持 1 文件 1 条目）。
+            min_chars:    最小有效正文字数。>0 时低于该值的文件跳过（空壳过滤）。
+
+        设计要点（飞轮断点修复，2026-11-25）：
+        - 读出用 errors="replace"：以前 UTF-8 解码失败会静默 `continue`，
+          等于「文件在目录里、但库里根本没有」，是漏料的一个隐蔽源头。
+        - 正文统一过 sanitize_text()：清掉 NUL 与控制字符，防止 UTF-16LE 残留
+          在 SQLite 里被 length() 截断成「看起来只有几个字」的幽灵条目。
+        - 切分后的每条都独立生成原文层块与块向量，保证新料立刻可块级溯源。
         """
         n = 0
+        skipped = 0
+        dropped = 0
+        written_ids: list[str] = []
         for md in sorted(Path(knowledge_dir).rglob("*.md")):
             try:
-                text = md.read_text(encoding="utf-8")
+                text = md.read_text(encoding="utf-8", errors="replace")
             except Exception:
+                skipped += 1
                 continue
+            text = sanitize_text(text)
+            if not text.strip():
+                skipped += 1
+                continue
+            # 最小长度闸门：只挡「测一下埋点有没有生效」这类空壳
+            if min_chars and len(text.strip()) < min_chars:
+                skipped += 1
+                continue
+
             title = md.stem
             for line in text.splitlines():
                 line = line.strip()
                 if line.startswith("#"):
                     title = line.lstrip("#").strip()
                     break
-            self.store.upsert(
-                Entry(
-                    entry_type="knowledge",
-                    entry_id=f"kb::{md.stem}",
-                    title=title,
-                    content=text,
-                    source=str(md),
+
+            parts = split_long_text(text, title, split_chars) if split_chars > 0 \
+                else [(title, text)]
+            multi = len(parts) > 1
+            # 幂等清理：同一份文档的旧条目可能有两种形态——
+            #   整篇版 `kb::X`（上次没切分）或切片版 `kb::X#1..#n`（上次切得更多）。
+            # 不清理就会出现「整篇 + 切片」两份重复内容同时进检索池，
+            # 一次提问返回同一文档的两段，既浪费 token 又互相抢排名。
+            family_re = re.compile(r"^" + re.escape(f"{id_prefix}{md.stem}") + r"(#\d+)?$")
+            stale = [x for x in self.store.list_entry_ids(f"{id_prefix}{md.stem}")
+                     if family_re.match(x)]
+            produced: list[str] = []
+            for i, (sub_title, body) in enumerate(parts, 1):
+                eid = f"{id_prefix}{md.stem}" if not multi else f"{id_prefix}{md.stem}#{i}"
+                # 子标题带上文件名与序号：既保留出处，又让 BM25 的标题权重
+                # 能命中「v9.2 §3 语义腿」这种定位性词组
+                use_title = sub_title if not multi else f"{md.stem} §{i} {sub_title}"
+                self.store.upsert(
+                    Entry(
+                        entry_type="knowledge",
+                        entry_id=eid,
+                        title=use_title,
+                        content=body,
+                        source=str(md),
+                        meta={"split_index": i, "split_total": len(parts)} if multi else {},
+                    )
                 )
-            )
-            n += 1
+                produced.append(eid)
+                written_ids.append(eid)
+            for eid in stale:
+                if eid not in produced:
+                    self.store.purge_entry(eid)
+                    dropped += 1
+            n += len(produced)
+
         if n:
             self._rebuild()
+            # 原文层：只为本次写入的条目补切块与块向量（不做全库扫描）
+            try:
+                from .config import CHUNK_INDEX_ENABLED, CHUNK_VECTOR_ENABLED
+                if CHUNK_INDEX_ENABLED:
+                    from .kb_layers import index_entry_chunks
+                    for eid in written_ids:
+                        entry_obj = self._resolver.get(eid)
+                        if entry_obj is not None:
+                            index_entry_chunks(
+                                self.store, self.embedder, entry_obj,
+                                with_vectors=CHUNK_VECTOR_ENABLED,
+                            )
+            except Exception as exc:  # noqa: BLE001
+                print(f"[warn] 原文层切块失败（不影响条目召回）：{exc}")
+
+        if skipped:
+            print(f"[ingest] {knowledge_dir}: 跳过 {skipped} 个空/过短/不可读文件")
+        if dropped:
+            print(f"[ingest] {knowledge_dir}: 清理 {dropped} 个陈旧切片（整篇/旧切分残留）")
         return n
 
     def ingest_code_repo(self, repo_dir: Path | str) -> int:

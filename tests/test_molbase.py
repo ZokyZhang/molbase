@@ -21,6 +21,24 @@ from molbase.tokens import TokenLedger, estimate_tokens
 from molbase.websearch import NullSearchProvider, SearchHit, create_search_provider
 
 
+def temp_orc(testcase, **kwargs) -> Orchestrator:
+    """
+    创建连**临时库**的编排器，供会写入数据（ingest / feedback）的用例使用。
+
+    背景（2026-11-25 清理）：这些用例以前直接 `Orchestrator()`，默认 db_path 是
+    data/molbase.db（生产库），于是 evo_a / tg_ops / led_a / rej_1 / qg_* 等
+    5~21 字的假条目被写进了真实知识库。它们的标题常常就是查询词本身
+    （title="数据库索引"，content="数据库索引"），BM25 标题权重 3.0 会把它们
+    顶到 top1 —— 召回「有结果但全是空话」，就是这么来的。
+    测试数据必须隔离，这是根因修复，不是清理的替代品。
+    """
+    tmpdir = tempfile.TemporaryDirectory()
+    testcase.addCleanup(tmpdir.cleanup)  # addCleanup 是 LIFO：先关 orc 再删目录
+    orc = Orchestrator(db_path=Path(tmpdir.name) / "test.db", **kwargs)
+    testcase.addCleanup(orc.close)
+    return orc
+
+
 class TestTokenize(unittest.TestCase):
     """分词测试。"""
 
@@ -201,28 +219,24 @@ class TestLLM(unittest.TestCase):
 
     def test_route_llm_semantic(self):
         """LLM 可用时用语义分类：规则会判 knowledge，但 LLM 判 code。"""
-        orc = Orchestrator(llm=_FakeLLM())
-        self.addCleanup(orc.close)
+        orc = temp_orc(self, llm=_FakeLLM())
         self.assertEqual(orc._route("帮我看看识别脸的那个函数"), "code")
 
     def test_route_fallback_on_llm_error(self):
         """LLM 抛异常时应降级回规则路由，绝不崩溃。"""
-        orc = Orchestrator(llm=_BrokenLLM())
-        self.addCleanup(orc.close)
+        orc = temp_orc(self, llm=_BrokenLLM())
         self.assertEqual(orc._route("帮我看看这段源码"), "code")
 
     def test_summarize_with_llm(self):
         """LLM 可用时应返回生成式摘要。"""
         with patch("molbase.orchestrator.COMPACT_MODE", "lossy"):
-            orc = Orchestrator(llm=_FakeLLM())
-            self.addCleanup(orc.close)
+            orc = temp_orc(self, llm=_FakeLLM())
             self.assertEqual(orc.summarize("任意内容"), "这是摘要。")
 
     def test_summarize_fallback_truncate(self):
         """无 LLM 时应降级为按长度截断原文。"""
         with patch("molbase.orchestrator.COMPACT_MODE", "lossy"):
-            orc = Orchestrator(llm=None)
-            self.addCleanup(orc.close)
+            orc = temp_orc(self, llm=None)
             out = orc.summarize("x" * 300, max_chars=50)
             self.assertEqual(len(out), 51)
 
@@ -330,22 +344,19 @@ class TestQueryRewrite(unittest.TestCase):
 
     def test_rewrite_with_llm(self):
         """LLM 可用时应改写口语化查询为检索友好关键词。"""
-        orc = Orchestrator(llm=_RewriteLLM())
-        self.addCleanup(orc.close)
+        orc = temp_orc(self, llm=_RewriteLLM())
         rw = orc._rewrite("我想了解一下数据库索引是怎么加速查询的呀")
         self.assertEqual(rw, "数据库索引 查询优化")
 
     def test_rewrite_fallback_no_llm(self):
         """无 LLM 时应降级返回原查询。"""
-        orc = Orchestrator()
-        self.addCleanup(orc.close)
+        orc = temp_orc(self)
         q = "数据库索引"
         self.assertEqual(orc._rewrite(q), q)
 
     def test_query_uses_rewrite(self):
         """query 应使用改写后的查询检索，并在响应中带回 rewritten。"""
-        orc = Orchestrator(llm=_RewriteLLM())
-        self.addCleanup(orc.close)
+        orc = temp_orc(self, llm=_RewriteLLM())
         orc.ingest_knowledge("rw_a", "数据库索引", "关于数据库索引的知识")
         resp = orc.query("我想了解数据库索引的知识")
         self.assertEqual(resp.rewritten, "数据库索引 查询优化")
@@ -405,8 +416,7 @@ class TestP1(unittest.TestCase):
 
     def test_reject_negative_feedback(self):
         """reject 负反馈应使热度下降。"""
-        orc = Orchestrator()
-        self.addCleanup(orc.close)
+        orc = temp_orc(self)
         orc.ingest_knowledge("rej_1", "测试", "内容")
         orc.feedback("rej_1", "adopt")  # +3
         before = orc.store.get("rej_1").heat
@@ -527,8 +537,7 @@ class TestTokenTrace(unittest.TestCase):
 
     def test_query_token_trace(self):
         """query 应附带 token 埋点，且基线（全表扫描）≥ 返回内容。"""
-        orc = Orchestrator()
-        self.addCleanup(orc.close)
+        orc = temp_orc(self)
         orc.ingest_knowledge("tk_a", "数据库索引", "数据库索引能加速查询速度")
         resp = orc.query("数据库索引")
         self.assertGreater(resp.token_estimate, 0)
@@ -569,8 +578,7 @@ class TestTokenLedger(unittest.TestCase):
 
     def test_orchestrator_token_stats(self):
         """orchestrator.token_stats() 应返回会话级累计统计。"""
-        orc = Orchestrator()
-        self.addCleanup(orc.close)
+        orc = temp_orc(self)
         orc.ingest_knowledge("led_a", "数据库索引", "数据库索引能加速查询")
         orc.ingest_knowledge("led_b", "查询优化", "查询优化避免全表扫描")
         orc.query("数据库索引")
@@ -810,8 +818,10 @@ class TestKnowledgeDirIngest(unittest.TestCase):
     """知识目录批量摄入测试。"""
     def test_ingest_knowledge_dir(self):
         """应批量摄入 markdown，标题取首个 # 标题，且可被 query 检索。"""
-        orc = Orchestrator()
-        self.addCleanup(orc.close)
+        # 必须用临时库：默认 db_path 指向生产库 data/molbase.db，
+        # 以前这条用例把「部署-虚拟机.md」等测试数据写进了生产库，
+        # 造出一批 5~27 字的假条目，标题就是查询词本身，长期霸占 BM25 top1。
+        orc = temp_orc(self)
         with tempfile.TemporaryDirectory() as tmp:
             md = Path(tmp) / "部署-虚拟机.md"
             md.write_text("# 虚拟机环境\n虚拟机 IP 是 10.0.0.200", encoding="utf-8")
@@ -826,8 +836,7 @@ class TestTagFilter(unittest.TestCase):
 
     def test_query_filter_by_single_tag(self):
         """query(tags=[...]) 应只返回含该标签的条目。"""
-        orc = Orchestrator()
-        self.addCleanup(orc.close)
+        orc = temp_orc(self)
         orc.ingest_knowledge("tg_ops", "部署说明", "systemd 部署服务", meta={"tags": ["运维"]})
         orc.ingest_knowledge("tg_arch", "架构设计", "模块化单体架构", meta={"tags": ["架构"]})
         resp = orc.query("部署", tags=["运维"])
@@ -837,8 +846,7 @@ class TestTagFilter(unittest.TestCase):
 
     def test_query_tags_and_semantics(self):
         """多标签应为 AND：只返回同时含全部标签的条目。"""
-        orc = Orchestrator()
-        self.addCleanup(orc.close)
+        orc = temp_orc(self)
         orc.ingest_knowledge("tg_env", "虚拟机环境", "虚拟机 IP 10.0.0.200 含密码", meta={"tags": ["环境", "敏感"]})
         orc.ingest_knowledge("tg_ops", "部署", "systemd 部署", meta={"tags": ["运维"]})
         resp = orc.query("虚拟机", tags=["环境", "敏感"])
@@ -848,8 +856,7 @@ class TestTagFilter(unittest.TestCase):
 
     def test_query_without_tags_unfiltered(self):
         """不带 tags 时应正常返回（不过滤）。"""
-        orc = Orchestrator()
-        self.addCleanup(orc.close)
+        orc = temp_orc(self)
         orc.ingest_knowledge("tg_a", "知识A", "关于数据库", meta={"tags": ["运维"]})
         resp = orc.query("数据库")
         self.assertTrue(any(r.entry_id == "tg_a" for r in resp.results))

@@ -15,7 +15,11 @@ M olBase 的知识库不是「一堆文档块」，而是四层互相咬合的�
 import hashlib
 
 from .chunking import chunk_markdown
-from .config import CHUNK_MAX_CHARS, CHUNK_OVERLAP_CHARS
+from .config import (
+    CHUNK_MAX_CHARS,
+    CHUNK_OVERLAP_CHARS,
+    CHUNK_VECTOR_MIN_CHARS,
+)
 
 # 标签同义词归一表（硬编码，不做外部依赖）：
 # 左值是实际出现过的写法，右值是受控词表的规范名。

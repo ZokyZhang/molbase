@@ -42,6 +42,8 @@ from urllib.parse import parse_qs, urlparse
 from .config import COMPACT_ENABLED, SANITIZE_ENABLED, SERVER_AUTH_TOKEN, SERVER_HOST, SERVER_PORT
 from .orchestrator import Orchestrator, QueryResponse, QueryResult
 from .sanitize import sanitize_text
+from .autoharvest import AUTO_HARVEST_ENABLED, AUTO_HARVEST_SCAN_SEC, AUTO_HARVEST_IDLE_SEC, AUTO_HARVEST_BATCH, SessionLedger, harvest_one, harvest_loop
+from .flywheel_bridge import feedback_bridge
 
 # 监控大屏页面路径（随包分发，服务启动后一步到位直接托管）
 _DASHBOARD_PATH = Path(__file__).resolve().parent / "dashboard.html"
@@ -288,6 +290,9 @@ class KBRequestHandler(BaseHTTPRequestHandler):
         if data is None:
             return self._err(400, "invalid json body")
 
+        sid = str(data.get("session_id", "")).strip()
+        if sid:
+            self.ledger.touch(sid)
         path = self.path.rstrip("/")
         # 记录接口调用（驱动「调用率」指标）：每次真实调用落库 api_calls
         if path == "/query":
@@ -308,6 +313,9 @@ class KBRequestHandler(BaseHTTPRequestHandler):
         if path == "/ingest/files":
             self.orc.record_api_call("ingest_files")
             return self._handle_ingest_files(data)
+        if path == "/session/end":
+            self.orc.record_api_call("session_end")
+            return self._ok(harvest_one(self.orc, self.ledger, str(data.get("session_id", "")).strip()))
         if path == "/harvest":
             self.orc.record_api_call("harvest")
             return self._handle_harvest(data)
@@ -387,6 +395,7 @@ class KBRequestHandler(BaseHTTPRequestHandler):
         if source not in ("manual", "auto"):
             source = "manual"
         self.orc.feedback(entry_id, action, session_id=session_id, source=source)
+        feedback_bridge(self.orc, entry_id, action, session_id, source)
         self._ok({"ok": True, "entry_id": entry_id, "action": action, "source": source})
 
     def _handle_summarize(self, data: dict[str, Any]) -> None:
@@ -424,6 +433,9 @@ class KBRequestHandler(BaseHTTPRequestHandler):
             return self._err(400, "missing entry_id/title/content")
         source = str(data.get("source", ""))
         meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+        session_id = str(data.get("session_id", "")).strip()
+        if session_id:
+            meta["session_id"] = session_id
         result = self.orc.ingest_knowledge(entry_id, title, content, source=source, meta=meta)
         self._ok({
             "ok": True,
@@ -541,7 +553,7 @@ def create_server(
     handler = type(
         "BoundKBRequestHandler",
         (KBRequestHandler,),
-        {"orc": orc, "auth_token": token},
+        {"orc": orc, "auth_token": token, "ledger": SessionLedger(orc.store)},
     )
     return ThreadingHTTPServer((host, port), handler)
 
@@ -569,6 +581,10 @@ def main() -> None:
     server = create_server(orc, host=args.host, port=args.port)
     # 启动后台快照线程（每 5 分钟采集一次趋势数据，v4 新增）
     threading.Thread(target=_snapshot_loop, args=(orc,), daemon=True).start()
+    if AUTO_HARVEST_ENABLED:
+        _ledger = SessionLedger(orc.store)
+        threading.Thread(target=harvest_loop, args=(orc, _ledger, AUTO_HARVEST_SCAN_SEC, AUTO_HARVEST_IDLE_SEC, AUTO_HARVEST_BATCH), daemon=True).start()
+        print("[molbase] 自动会话回写：已启动")
     print(f"[molbase] 服务已启动: http://{args.host}:{args.port}")
     print(f"[molbase] 监控大屏:   http://{args.host}:{args.port}/  (数据源自知识库 /metrics + /stats)")
     print(f"[molbase] 鉴权: {'已启用' if server.RequestHandlerClass.auth_token else '未启用'}")

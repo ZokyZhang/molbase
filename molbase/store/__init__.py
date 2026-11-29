@@ -849,6 +849,62 @@ class Store:
         self._conn.commit()
         return cur.rowcount > 0
 
+    def purge_entry(self, entry_id: str) -> bool:
+        """
+        彻底删除一条知识：条目本体 + 原文层切块 + 全部向量（entry/chunk 两种）。
+
+        为什么不能只用 delete()：它只删 entries 表，chunks 与 vector_index 会留下
+        悬挂行（块正文还在、向量还在），检索时可能以「查得到 content 却查不到条目」
+        的形态继续占位，而且白占磁盘。清理类操作必须走这个方法。
+
+        为什么块向量要单独按 chunk_id 删：vector_index 里块向量的 owner_id 是
+        chunk_id（如 `chunk::a1b2`），不是 entry_id。只按 entry_id 删只能删掉
+        条目级向量，块向量会全部变成悬挂——这正是白盒用例抓到的缺陷。
+        """
+        cur = self._conn.cursor()
+        chunk_ids = [r[0] for r in cur.execute(
+            "SELECT chunk_id FROM chunks WHERE entry_id = ?", (entry_id,)
+        ).fetchall()]
+        cur.execute("DELETE FROM chunks WHERE entry_id = ?", (entry_id,))
+        cur.execute("DELETE FROM vector_index WHERE owner_id = ?", (entry_id,))
+        # 分批删块向量：SQLite 单语句参数上限 999，长文档可达数千块
+        for i in range(0, len(chunk_ids), 500):
+            batch = chunk_ids[i:i + 500]
+            holes = ",".join("?" * len(batch))
+            cur.execute(
+                f"DELETE FROM vector_index WHERE owner_id IN ({holes})",  # nosec B608
+                batch,
+            )
+        cur.execute("DELETE FROM entries WHERE entry_id = ?", (entry_id,))
+        ok = cur.rowcount > 0
+        self._conn.commit()
+        return ok
+
+    def purge_orphans(self) -> dict:
+        """
+        清理悬挂数据：条目已被删，但原文层切块或向量还留在库里。
+
+        历史成因：早期的 delete() 只删 entries 表。一次清理 63 条空壳后，
+        chunks 表里还躺着 63 条块正文、vector_index 里 2000+ 条向量
+        仍指向不存在的条目——它们会拖慢全量扫描，也白占磁盘。
+        返回三类删除行数，便于审计。
+        """
+        cur = self._conn.cursor()
+        n_chunk = cur.execute(
+            "DELETE FROM chunks WHERE entry_id NOT IN (SELECT entry_id FROM entries)"
+        ).rowcount
+        n_entry_vec = cur.execute(
+            "DELETE FROM vector_index WHERE owner_kind = 'entry' "
+            "AND owner_id NOT IN (SELECT entry_id FROM entries)"
+        ).rowcount
+        n_chunk_vec = cur.execute(
+            "DELETE FROM vector_index WHERE owner_kind = 'chunk' "
+            "AND owner_id NOT IN (SELECT chunk_id FROM chunks)"
+        ).rowcount
+        self._conn.commit()
+        return {"chunks": n_chunk, "entry_vectors": n_entry_vec,
+                "chunk_vectors": n_chunk_vec}
+
     def get(self, entry_id: str) -> Optional[Entry]:
         """按 ID 读取单条条目，不存在返回 None。"""
         import json
@@ -875,6 +931,27 @@ class Store:
         cur = self._conn.cursor()
         cur.execute("SELECT * FROM entries")
         return [self._row_to_entry(r) for r in cur.fetchall()]
+
+    def list_entry_ids(self, prefix: str = "") -> list[str]:
+        """
+        只取 entry_id 列表（可按前缀过滤），不读正文。
+
+        用途：批量入库时做「幂等清理」——同一份文档上次被切成 #1/#2，
+        这次内容变短只切 1 条，旧的 #2 就成了悬挂片段；反过来整篇版
+        也要在切分后清掉，否则库里同时存在「整篇 + 切片」两份重复内容。
+        只查 id 列，不碰 content，几十毫秒级。
+        """
+        cur = self._conn.cursor()
+        if prefix:
+            # 转义 LIKE 通配符，避免 id 里的 _ / % 被当成模式
+            esc = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+            cur.execute(
+                "SELECT entry_id FROM entries WHERE entry_id LIKE ? ESCAPE '\\'",
+                (esc + "%",),
+            )
+        else:
+            cur.execute("SELECT entry_id FROM entries")
+        return [r[0] for r in cur.fetchall()]
 
     # ------------------------------------------------------------------ 反馈回写
     def add_heat(self, entry_id: str, weight: float) -> None:
@@ -1059,7 +1136,20 @@ class Store:
                 "SELECT * FROM metrics WHERE is_test = 0 ORDER BY id DESC LIMIT ?",
                 (limit,),
             )
-        return [dict(r) for r in cur.fetchall()]
+        result = []
+        for r in cur.fetchall():
+            row = dict(r)
+            # 明细行派生指标：仅在数据库缺列或值为 None 时补算，已有数值保留
+            if row.get("recall_return_ratio") is None:
+                hits = row.get("hits") or 0
+                recall = row.get("recall_candidates") or 0
+                row["recall_return_ratio"] = round(hits / recall, 4) if recall else 0.0
+            if row.get("saved_ratio") is None:
+                actual = row.get("actual_tokens") or 0
+                base = row.get("baseline_tokens") or 0
+                row["saved_ratio"] = round((base - actual) / base, 4) if base else 0.0
+            result.append(row)
+        return result
 
     def metric_aggregate(self, include_test: bool = False) -> dict:
         """
@@ -1921,6 +2011,13 @@ class Store:
                 sessions.add(r["session_id"])
         for r in cur.execute("SELECT entry_id FROM entries WHERE entry_id LIKE 'session::%'"):
             sessions.add(r["entry_id"].replace("session::", "", 1))
+        for r in cur.execute("SELECT meta FROM entries WHERE meta LIKE '%session_id%'"):
+            try:
+                meta_data = json.loads(r["meta"])
+                if "session_id" in meta_data and meta_data["session_id"]:
+                    sessions.add(meta_data["session_id"])
+            except json.JSONDecodeError:
+                continue
 
         rows: list[dict] = []
         for sid in sessions:
@@ -1958,6 +2055,13 @@ class Store:
                 sessions.add(r["session_id"])
         for r in cur.execute("SELECT entry_id FROM entries WHERE entry_id LIKE 'session::%'"):
             sessions.add(r["entry_id"].replace("session::", "", 1))
+        for r in cur.execute("SELECT meta FROM entries WHERE meta LIKE '%session_id%'"):
+            try:
+                meta_data = json.loads(r["meta"])
+                if "session_id" in meta_data and meta_data["session_id"]:
+                    sessions.add(meta_data["session_id"])
+            except json.JSONDecodeError:
+                continue
 
         query_route_sql = "route IN ('knowledge','code','skill')"
         out: list[dict] = []
