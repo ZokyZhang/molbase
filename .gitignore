@@ -14,6 +14,9 @@ venv/
 *.sqlite
 *.sqlite3
 
+# ---- 飞轮趋势报告产物（含查询原文，历史数据不入库）----
+monitor/
+
 # ---- WorkBuddy 工作区内部数据 ----
 .workbuddy/
 
