@@ -136,6 +136,7 @@
 | 三管道路由 | 财务走强标签、非财务走语义向量+rerank、外网走搜索代理 |
 | 外网隔离 | 搜索代理唯一触网点 → 纯文本净化 → 9B 提炼 → 27B 复核通过才 ingest，原始数据不落盘不落库 |
 | 飞轮闭环 | 会话结束 → 9B 提炼 → 27B 评价 → 回写（校验结果）→ 检索命中 |
+| 飞轮监测 | 埋点 SQLite 记录查询/回写事件，用「复用率」区分 smart 与代工，验证越用越精准 |
 | 显存调度 | 全冷启动、串行独占，延迟换 token 与质量（既定权衡） |
 | 降级策略 | L0~L4 五级，显式开关、不隐式静默降级 |
 
@@ -166,6 +167,8 @@ gateway/                           网关主服务（三层编排 + 三管道路
   flywheel.py                      飞轮（9B 提炼→27B 评价→ingest/丢弃）
   search_agent_client.py           搜索代理客户端（唯一出网点）
   server.py                        HTTP 入口（/query /skill /code /session/end）
+  telemetry.py                     飞轮监测埋点（SQLite，可区分飞轮/种子）
+  monitor_report.py                飞轮健康度分析脚本（复用率/趋势/判定）
 
 search_agent/                      搜索代理（外网隔离红线）
   sanitizer.py                     纯文本净化（去脚本/注入/HTML）
@@ -178,7 +181,7 @@ molbase_patch/                     MolBase 契约层补丁
   contract_endpoints.py            P3 契约 10 端点 sidecar（端口 8083）
   DEPLOY.md                        部署到虚拟机 molbase 的说明
 
-tests/                             全量测试体系（8 套件，140 项断言）
+tests/                             全量测试体系（9 套件，147 项断言）
 smoke_test.py                      逻辑冒烟测试（mock 依赖，21 项断言）
 CHANGELOG.md                       迭代版本说明
 ```
@@ -202,6 +205,9 @@ cd molbase_patch && python contract_endpoints.py
 
 # 4. MolBase 触发器（会话结束飞轮，部署到虚拟机）
 cd molbase_patch && python session_end_trigger.py
+
+# 5. 飞轮健康度报告（查看飞轮是否真实闭环、复用率、越用越精准趋势）
+cd gateway && python monitor_report.py
 ```
 
 ### 服务与端口
@@ -219,19 +225,20 @@ cd molbase_patch && python session_end_trigger.py
 ## 7. 测试
 
 ```bash
-# 单元测试（mock 依赖，无需真实模型/库，108 项）
+# 单元测试（mock 依赖，无需真实模型/库，115 项）
 python -m unittest discover -s tests -p "test_whitebox.py"   # 白盒 47
 python -m unittest discover -s tests -p "test_boundary.py"   # 边界 15
 python -m unittest discover -s tests -p "test_negative.py"   # 反向 20
 python -m unittest discover -s tests -p "test_security.py"   # 安全 15
 python -m unittest discover -s tests -p "test_flywheel.py"   # 飞轮单元 11
+python -m unittest discover -s tests -p "test_telemetry.py"  # 飞轮监测埋点 7
 
 # 黑盒 + 全量指南验收（需先启动网关/搜索代理/契约端点三服务）
 python -m unittest tests.test_blackbox   # 黑盒 HTTP 15
 python tests/run_full_guide.py           # 全量指南验收 16
 ```
 
-当前全量结果：**单元 108/108 · 黑盒 15/15 · 全量指南 16/16**。
+当前全量结果：**单元 115/115 · 黑盒 15/15 · 全量指南 16/16**。
 
 ---
 
@@ -271,5 +278,5 @@ python tests/run_full_guide.py           # 全量指南验收 16
 
 | 版本 | 日期 | 说明 |
 |---|---|---|
-| v2.0.0 | 2026-12-04 | 三层架构重构 + 全量测试体系（8 套件 140 项）+ 修复 11 缺陷（含 SSRF 高危）+ 安全加固 + 端口调整，详见 [CHANGELOG.md](CHANGELOG.md) |
+| v2.0.0 | 2026-12-04 | 三层架构重构 + 飞轮监测埋点 + 全量测试体系（9 套件 147 项）+ 修复 11 缺陷（含 SSRF 高危）+ 安全加固 + 端口调整，详见 [CHANGELOG.md](CHANGELOG.md) |
 | v1.0.0 | 2026-12-02 | 初版交付：三层架构 + 五组接口契约 + 网关/搜索代理/触发器 |

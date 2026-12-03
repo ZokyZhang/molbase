@@ -41,13 +41,14 @@ class MolBaseClient:
             response["results"] = []
         return response
 
-    def ingest(self, entry_id, title, content, tags):
+    def ingest(self, entry_id, title, content, tags, meta=None):
         """
         知识存储接口：新增知识条目。
         :param entry_id: 条目唯一标识
         :param title: 条目标题
         :param content: 条目内容
         :param tags: 条目标签列表
+        :param meta: 附加元数据字典（如 source="flywheel"），会合并进 payload.meta，用于区分条目来源
         :return: 操作结果字典
         """
         payload = {
@@ -56,6 +57,9 @@ class MolBaseClient:
             "content": content,
             "meta": {"tags": tags}
         }
+        # 合并额外 meta 字段（如 source="flywheel"），支撑「可区分」飞轮条目与种子条目
+        if meta:
+            payload["meta"].update(meta)
         return self._post("/ingest/knowledge", payload)
 
     def feedback(self, entry_id, action):

@@ -51,7 +51,8 @@ class MockMolBase:
         self.query_calls.append((text, top_k))
         return self.query_result
 
-    def ingest(self, entry_id, title, content, tags):
+    def ingest(self, entry_id, title, content, tags, meta=None):
+        # 接受 meta 参数以兼容真实 MolBaseClient.ingest 签名，但存储保持 4 元组（不破坏既有断言）
         self.last_ingest = (entry_id, title, content, tags)
         self.ingest_calls.append((entry_id, title, content, tags))
         return {"code": 0}

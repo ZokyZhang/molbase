@@ -67,7 +67,7 @@ class TestFlywheelClosedLoop(unittest.TestCase):
         store = {}
 
         class StatefulMB(MockMolBase):
-            def ingest(self, entry_id, title, content, tags):
+            def ingest(self, entry_id, title, content, tags, meta=None):
                 self.ingest_calls.append((entry_id, title, content, tags))
                 store[entry_id] = {"entry_id": entry_id, "title": title, "content": content, "score": 0.9}
 

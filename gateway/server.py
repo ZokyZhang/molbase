@@ -1,4 +1,5 @@
 import json
+import time
 import http.server
 import socketserver
 from config import GATEWAY_PORT, MOLBASE_URL, OLLAMA_URL, EXEC_MODEL, REVIEW_MODEL, TOKEN_BUDGET_INPUT, TOKEN_BUDGET_OUTPUT, CONFIDENCE_LOW, CONFIDENCE_HIGH, IDLE_TIMEOUT
@@ -10,6 +11,7 @@ from budget import BudgetGate
 from confidence import ConfidenceGate
 from flywheel import Flywheel
 from search_agent_client import SearchAgentClient
+from telemetry import Telemetry
 
 G = {}
 
@@ -48,6 +50,7 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             if not G["budget"].check(query):
                 self._send_json({"error": "超预算"}, 402)
                 return
+            t0 = time.time()
             try:
                 content, pipeline = G["orchestrator"].run(query)
             except Exception as e:
@@ -55,7 +58,12 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"error": f"Internal error: {type(e).__name__}"}, 500)
                 return
             score = G["confidence"].assess(content)
-            if G["confidence"].should_block(score):
+            blocked = G["confidence"].should_block(score)
+            # 埋点补记置信度/拦截状态/耗时
+            tele = G.get("telemetry")
+            if tele is not None and G["orchestrator"].last_query_rowid is not None:
+                tele.finalize_query(G["orchestrator"].last_query_rowid, score, blocked, (time.time() - t0) * 1000)
+            if blocked:
                 self._send_json({"blocked": True, "hint": "请补充信息", "content": content})
             else:
                 self._send_json({"content": content, "pipeline": pipeline, "confidence": score})
@@ -106,9 +114,10 @@ def run():
     search_agent = SearchAgentClient()
     router = Router(molbase_client, search_agent)
     budget_gate = BudgetGate(TOKEN_BUDGET_INPUT, TOKEN_BUDGET_OUTPUT)
-    orchestrator = Orchestrator(exec_inf, review_inf, molbase_client, router, budget_gate)
+    telemetry = Telemetry()  # 飞轮监测埋点库（零依赖 SQLite）
+    orchestrator = Orchestrator(exec_inf, review_inf, molbase_client, router, budget_gate, telemetry)
     confidence_gate = ConfidenceGate(CONFIDENCE_LOW, CONFIDENCE_HIGH, review_inf)
-    flywheel = Flywheel(exec_inf, review_inf, molbase_client, IDLE_TIMEOUT)
+    flywheel = Flywheel(exec_inf, review_inf, molbase_client, IDLE_TIMEOUT, telemetry)
     G["molbase"] = molbase_client
     G["exec_inf"] = exec_inf
     G["review_inf"] = review_inf
@@ -118,6 +127,7 @@ def run():
     G["budget"] = budget_gate
     G["confidence"] = confidence_gate
     G["flywheel"] = flywheel
+    G["telemetry"] = telemetry
     server = socketserver.TCPServer(("127.0.0.1", GATEWAY_PORT), GatewayHandler)
     print(f"Gateway started on 127.0.0.1:{GATEWAY_PORT}")
     server.serve_forever()

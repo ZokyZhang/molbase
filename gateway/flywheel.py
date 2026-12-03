@@ -15,11 +15,12 @@ class Flywheel:
     # 保留尾部（最近内容），丢弃更早的头部。
     MAX_TRANSCRIPT_CHARS = 6000
 
-    def __init__(self, exec_inference, review_inference, molbase_client, idle_timeout: int = 300):
+    def __init__(self, exec_inference, review_inference, molbase_client, idle_timeout: int = 300, telemetry=None):
         self.exec_inference = exec_inference
         self.review_inference = review_inference
         self.molbase_client = molbase_client
         self.idle_timeout = idle_timeout
+        self.telemetry = telemetry  # 可选：飞轮监测埋点（None 则不埋点，向后兼容）
         self._last_active = time.time()
         self._seq = 0  # 进程内自增序号，保证 entry_id 唯一（毫秒时间戳仍可能同毫秒碰撞）
 
@@ -47,13 +48,25 @@ class Flywheel:
         
         return title, tags
 
+    def _record(self, session_id: str, status: str, reason: str, entry_id: str,
+                title: str, candidate: str, tags: List[str], start_ts: float):
+        """
+        飞轮事件埋点。telemetry 为 None 时静默跳过（向后兼容，不影响既有单测）。
+        """
+        if self.telemetry is not None:
+            duration_ms = (time.time() - start_ts) * 1000
+            self.telemetry.record_flywheel(
+                session_id, status, reason, entry_id, title, candidate, tags, duration_ms)
+
     def on_session_end(self, session_id: str, transcript: str) -> Dict[str, Any]:
         """
         会话结束时的完整三层处理逻辑：
         1. 9B 提炼候选新知识。
         2. 27B 评价候选知识价值。
         3. 有价值则 ingest 回写，无价值则丢弃。
+        全程埋点飞轮事件，供监测体系验证飞轮是否真实闭环。
         """
+        start_ts = time.time()
         # 裁剪超长转录（保留尾部最近内容），避免超过 9B context 触发 Ollama 400 导致静默丢弃
         transcript = transcript or ""
         if len(transcript) > self.MAX_TRANSCRIPT_CHARS:
@@ -68,6 +81,7 @@ class Flywheel:
         
         # 若候选为空或为"无"，直接丢弃
         if not candidate or candidate.strip().rstrip("。. ") == "无":
+            self._record(session_id, "discarded", "no_candidate", None, "", candidate, [], start_ts)
             return {"status": "discarded", "reason": "no_candidate", "session_id": session_id}
         
         # 第二层：27B 评价
@@ -84,13 +98,17 @@ class Flywheel:
             title, tags = self._parse_verdict(verdict, candidate)
             self._seq += 1
             entry_id = f"{session_id}_{int(time.time() * 1000)}_{self._seq}"
-            result = self.molbase_client.ingest(entry_id, title, candidate, tags)
+            # 回写时打 source=flywheel 标记，双保险「可区分」飞轮条目与种子条目
+            result = self.molbase_client.ingest(entry_id, title, candidate, tags, meta={"source": "flywheel"})
             # 校验回写结果：失败（含 "error"）时如实上报，避免"harvested"谎报导致飞轮假闭环
             if isinstance(result, dict) and result.get("error"):
+                self._record(session_id, "ingest_failed", None, entry_id, title, candidate, tags, start_ts)
                 return {"status": "ingest_failed", "session_id": session_id,
                         "entry_id": entry_id, "error": result["error"]}
+            self._record(session_id, "harvested", None, entry_id, title, candidate, tags, start_ts)
             return {"status": "harvested", "session_id": session_id, "entry_id": entry_id}
         else:
+            self._record(session_id, "discarded", "no_value", None, "", candidate, [], start_ts)
             return {"status": "discarded", "reason": "no_value", "session_id": session_id}
 
     def check_idle_timeout(self, session_id: str, transcript: str) -> Dict[str, Any]:
