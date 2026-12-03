@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>知识网关框架可视化图</title>
+    <style>
+        :root {
+            --bg-color: #f5f7fa;
+            --text-color: #1a1a2e;
+            --title-color: #0f172a;
+            --accent-color: #2563eb;
+            --warning-color: #dc2626;
+            --card-bg: #ffffff;
+            --border-color: #e2e8f0;
+            --shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
+            --line-color: #94a3b8;
+        }
+
+        body {
+            font-family: 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+            background-color: var(--bg-color);
+            color: var(--text-color);
+            margin: 0;
+            padding: 20px;
+            line-height: 1.5;
+        }
+
+        h1 {
+            text-align: center;
+            color: var(--title-color);
+            margin-bottom: 40px;
+            font-size: 2rem;
+            border-bottom: 2px solid var(--accent-color);
+            padding-bottom: 10px;
+            display: inline-block;
+            left: 50%;
+            transform: translateX(-50%);
+        }
+
+        .section {
+            margin-bottom: 50px;
+            background: var(--card-bg);
+            border-radius: 12px;
+            box-shadow: var(--shadow);
+            padding: 25px;
+            border: 1px solid var(--border-color);
+        }
+
+        .section-title {
+            color: var(--title-color);
+            font-size: 1.5rem;
+            margin-bottom: 20px;
+            font-weight: 700;
+            border-left: 5px solid var(--accent-color);
+            padding-left: 15px;
+        }
+
+        /* 通用卡片样式 */
+        .card {
+            background: #f8fafc;
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 15px;
+            margin-bottom: 10px;
+            text-align: center;
+            font-weight: 600;
+            color: var(--text-color);
+            position: relative;
+        }
+
+        .card span {
+            display: block;
+            font-size: 0.9rem;
+            color: #64748b;
+            margin-top: 5px;
+        }
+
+        /* 1. 技术栈 */
+        .tech-stack {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 15px;
+            justify-content: center;
+        }
+
+        /* 2. 四层架构 */
+        .layer-arch {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 20px;
+        }
+        .layer-box {
+            width: 80%;
+            max-width: 600px;
+            border: 2px solid var(--accent-color);
+            background: #fff;
+            padding: 15px;
+            border-radius: 8px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.05);
+            position: relative;
+        }
+        .layer-title {
+            font-weight: bold;
+            color: var(--accent-color);
+            margin-bottom: 5px;
+            display: block;
+        }
+        .layer-desc {
+            font-size: 0.9rem;
+            color: #475569;
+        }
+        .arrow-down {
+            font-size: 24px;
+            color: var(--line-color);
+        }
+
+        /* 3. 统一三层结构 */
+        .matrix-3x3 {
+            display: grid;
+            grid-template-columns: 1fr 1fr 1fr;
+            grid-template-rows: 1fr 1fr 1fr;
+            gap: 10px;
+            width: 100%;
+        }
+        .matrix-cell {
+            border: 1px solid var(--border-color);
+            background: #fff;
+            padding: 10px;
+            border-radius: 6px;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            font-size: 0.9rem;
+        }
+        .matrix-header {
+            font-weight: bold;
+            color: var(--title-color);
+            border-bottom: 2px solid var(--border-color);
+            margin-bottom: 5px;
+        }
+        .matrix-row-label {
+            font-weight: bold;
+            color: var(--accent-color);
+            border-right: 2px solid var(--border-color);
+            margin-right: 5px;
+            width: 100%;
+            text-align: center;
+        }
+        .sync-note {
+            margin-top: 15px;
+            font-size: 0.85rem;
+            color: #64748b;
+            background: #f1f5f9;
+            padding: 8px;
+            border-radius: 4px;
+            text-align: center;
+        }
+
+        /* 4. 三管道路由 */
+        .routes-container {
+            display: flex;
+            flex-direction: column;
+            gap: 15px;
+        }
+        .route-item {
+            display: flex;
+            align-items: center;
+            background: #fff;
+            border: 1px solid var(--border-color);
+            border-radius: 8px;
+            padding: 10px 15px;
+            position: relative;
+        }
+        .route-label {
+            width: 120px;
+            font-weight: bold;
+            color: var(--accent-color);
+            flex-shrink: 0;
+        }
+        .route-path {
+            flex-grow: 1;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            font-size: 0.9rem;
+            color: #334155;
+        }
+        .step {
+            padding: 2px 8px;
+            background: #e2e8f0;
+            border-radius: 4px;
+            font-size: 0.8rem;
+        }
+        .arrow-right {
+            color: var(--line-color);
+            font-size: 1.2rem;
+        }
+
+        /* 5. 外网隔离四关卡 */
+        .isolation-grid {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 20px;
+            align-items: center;
+        }
+        .zone-label {
+            font-weight: bold;
+            text-align: center;
+            padding: 10px;
+            border-radius: 6px;
+            color: white;
+        }
+        .zone-untrusted { background-color: var(--warning-color); }
+        .zone-trusted { background-color: var(--accent-color); }
+        
+        .gates-container {
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            align-items: center;
+        }
+        .gate {
+            width: 100%;
+            max-width: 400px;
+            background: #fff;
+            border: 2px solid var(--border-color);
+            padding: 10px;
+            border-radius: 6px;
+            text-align: center;
+            font-weight: 600;
+            position: relative;
+        }
+        .gate::after {
+            content: '↓';
+            position: absolute;
+            bottom: -15px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: var(--line-color);
+            font-size: 20px;
+        }
+        .gate:last-child::after { content: ''; }
+
+        /* 6. 飞轮闭环 */
+        .flywheel {
+            display: flex;
+            flex-wrap: wrap;
+            justify-content: center;
+            gap: 10px;
+            align-items: center;
+        }
+        .flywheel-step {
+            background: var(--accent-color);
+            color: white;
+            padding: 8px 15px;
+            border-radius: 20px;
+            font-size: 0.9rem;
+            position: relative;
+            box-shadow: 0 2px 4px rgba(37, 99, 235, 0.3);
+        }
+        .breakpoint {
+            background: var(--warning-color);
+            color: white;
+            padding: 5px 10px;
+            border-radius: 4px;
+            font-size: 0.8rem;
+            margin: 0 5px;
+            font-weight: bold;
+        }
+        .chain-arrow {
+            color: var(--line-color);
+            font-size: 1.2rem;
+        }
+
+        /* 7. 显存调度 */
+        .memory-schedule {
+            display: flex;
+            flex-direction: column;
+            gap: 15px;
+        }
+        .schedule-item {
+            border-left: 4px solid var(--accent-color);
+            padding-left: 15px;
+            background: #f8fafc;
+            padding: 15px;
+            border-radius: 0 8px 8px 0;
+        }
+        .schedule-title {
+            font-weight: bold;
+            color: var(--title-color);
+            margin-bottom: 5px;
+            display: block;
+        }
+        .schedule-desc {
+            font-size: 0.9rem;
+            color: #475569;
+        }
+        .path-flow {
+            margin-top: 10px;
+            font-family: monospace;
+            background: #fff;
+            padding: 10px;
+            border: 1px dashed var(--border-color);
+            border-radius: 4px;
+            color: var(--text-color);
+            font-size: 0.85rem;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>知识网关框架可视化图</h1>
+
+    <!-- 1. 技术栈 -->
+    <div class="section">
+        <div class="section-title">1. 技术栈</div>
+        <div class="tech-stack">
+            <div class="card">Python 3.13 零依赖</div>
+            <div class="card">Ollama qwen3.5-9b 执行</div>
+            <div class="card">Ollama qwen3.6-27b-q3 复核</div>
+            <div class="card">bge-m3 向量</div>
+            <div class="card">MolBase 知识底座</div>
+            <div class="card">外部模型审批</div>
+            <div class="card">全冷启动</div>
+        </div>
+    </div>
+
+    <!-- 2. 四层架构 -->
+    <div class="section">
+        <div class="section-title">2. 四层架构</div>
+        <div class="layer-arch">
+            <div class="layer-box">
+                <span class="layer-title">入口层</span>
+                <div class="layer-desc">HTTP 网关：预算闸 + 权限校验 + 意图分类</div>
+            </div>
+            <div class="arrow-down">↓</div>
+            <div class="layer-box">
+                <span class="layer-title">本地模型层</span>
+                <div class="layer-desc">9B 执行 (含初步置信度) + 27B 复核</div>
+            </div>
+            <div class="arrow-down">↓</div>
+            <div class="layer-box">
+                <span class="layer-title">远端模型层</span>
+                <div class="layer-desc">外部模型审批：评价 + 回写</div>
+            </div>
+            <div class="arrow-down">↓</div>
+            <div class="layer-box">
+                <span class="layer-title">知识库层</span>
+                <div class="layer-desc">MolBase: L2 情节记忆 harvest / L4 程序性记忆 tooltrace + 向量 + 标签</div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 3. 统一三层结构 -->
+    <div class="section">
+        <div class="section-title">3. 统一三层结构</div>
+        <div class="matrix-3x3">
+            <!-- Headers -->
+            <div class="matrix-cell matrix-header">知识获取</div>
+            <div class="matrix-cell matrix-header">技能调用</div>
+            <div class="matrix-cell matrix-header">代码实现</div>
+
+            <!-- Row 1: 执行层 -->
+            <div class="matrix-row-label">执行层 (9B)</div>
+            <div class="matrix-cell">获取</div>
+            <div class="matrix-cell">调用</div>
+            <div class="matrix-cell">实现</div>
+
+            <!-- Row 2: 复核层 -->
+            <div class="matrix-row-label">复核层 (27B)</div>
+            <div class="matrix-cell">获取</div>
+            <div class="matrix-cell">调用</div>
+            <div class="matrix-cell">实现</div>
+
+            <!-- Row 3: 审批层 -->
+            <div class="matrix-row-label">审批层 (外部)</div>
+            <div class="matrix-cell">评价</div>
+            <div class="matrix-cell">评价</div>
+            <div class="matrix-cell">评价</div>
+        </div>
+        <div class="sync-note">
+            标注同步两段 = 9B 执行 + 27B 复核；异步一段 = 外部评价回写
+        </div>
+    </div>
+
+    <!-- 4. 三管道路由 -->
+    <div class="section">
+        <div class="section-title">4. 三管道路由</div>
+        <div class="routes-container">
+            <!-- Route 1 -->
+            <div class="route-item">
+                <div class="route-label">财务标签管道</div>
+                <div class="route-path">
+                    <span class="step">标签检索</span>
+                    <span class="arrow-right">→</span>
+                    <span class="step">9B 提炼</span>
+                    <span class="arrow-right">→</span>
+                    <span class="step">27B 复核</span>
+                </div>
+            </div>
+            <!-- Route 2 -->
+            <div class="route-item">
+                <div class="route-label">非财务 RAG 管道</div>
+                <div class="route-path">
+                    <span class="step">向量检索 + rerank</span>
+                    <span class="arrow-right">→</span>
+                    <span class="step">9B 提炼</span>
+                    <span class="arrow-right">→</span>
+                    <span class="step">27B 复核</span>
+                </div>
+            </div>
+            <!-- Route 3 -->
+            <div class="route-item">
+                <div class="route-label">外网搜索管道</div>
+                <div class="route-path">
+                    <span class="step">搜索代理</span>
+                    <span class="arrow-right">→</span>
+                    <span class="step">纯文本净化</span>
+                    <span class="arrow-right">→</span>
+                    <span class="step">9B 提炼</span>
+                    <span class="arrow-right">→</span>
+                    <span class="step">27B 复核</span>
+                    <span class="arrow-right">→</span>
+                    <span class="step">入本地</span>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 5. 外网隔离四关卡 -->
+    <div class="section">
+        <div class="section-title">5. 外网隔离四关卡</div>
+        <div class="isolation-grid">
+            <div class="zone-label zone-untrusted">外网不可信区</div>
+            <div class="gates-container">
+                <div class="gate">① 唯一触网点搜索代理</div>
+                <div class="gate">② 纯文本净化去脚本注入</div>
+                <div class="gate">③ 9B 提炼去无关有害</div>
+                <div class="gate">④ 27B 复核通过才 ingest</div>
+            </div>
+            <div class="zone-label zone-trusted">本地可信区</div>
+        </div>
+    </div>
+
+    <!-- 6. 飞轮闭环 -->
+    <div class="section">
+        <div class="section-title">6. 飞轮闭环</div>
+        <div class="flywheel">
+            <div class="flywheel-step">会话结束捕获</div>
+            <span class="chain-arrow">→</span>
+            <div class="flywheel-step">27B 会话评价</div>
+            <span class="chain-arrow">→</span>
+            <div class="flywheel-step">27B 知识评价</div>
+            <span class="chain-arrow">→</span>
+            <div class="flywheel-step">清洗过滤</div>
+            <span class="chain-arrow">→</span>
+            <div class="flywheel-step">27B 自动打标</div>
+            <span class="chain-arrow">→</span>
+            <div class="flywheel-step">回写知识库</div>
+            <span class="chain-arrow">→</span>
+            <div class="flywheel-step">存量命中</div>
+            <span class="chain-arrow">→</span>
+            <div class="flywheel-step">会话结束捕获</div>
+            
+            <!-- 断点标注 -->
+            <div style="margin-top: 10px; font-size: 0.8rem; color: #64748b;">
+                断点 A: 知识评价 | 断点 B: 清洗过滤 | 断点 C: 自动打标 (补链)
+            </div>
+        </div>
+    </div>
+
+    <!-- 7. 显存调度 -->
+    <div class="section">
+        <div class="section-title">7. 显存调度</div>
+        <div class="memory-schedule">
+            <div class="schedule-item">
+                <span class="schedule-title">全冷启动策略</span>
+                <div class="schedule-desc">不常驻、按需加载、用完卸载、串行独占。</div>
+            </div>
+            <div class="schedule-item">
+                <span class="schedule-title">在线路径 (两次串行冷启动)</span>
+                <div class="schedule-desc">加载 9B → 9B 执行 → 卸载 → 加载 27B → 27B 复核 → 卸载 → 返回</div>
+                <div class="path-flow">
+                    Load(9B) → Exec(9B) → Unload → Load(27B) → Rev(27B) → Unload → Return
+                </div>
+            </div>
+            <div class="schedule-item">
+                <span class="schedule-title">27B 双重用途说明</span>
+                <div class="schedule-desc">
+                    1. <strong>在线复核 (C 点)</strong>：实时对话质量把关。<br>
+                    2. <strong>异步飞轮评价打标 (A 点)</strong>：会话后知识沉淀。<br>
+                    <em>两者不矛盾，通过串行调度实现。</em>
+                </div>
+            </div>
+        </div>
+    </div>
+
+</body>
+</html>

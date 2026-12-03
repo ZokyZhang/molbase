@@ -1,0 +1,157 @@
+你是纯执行器，只输出代码，不输出解释、不输出 markdown 代码块标记（不要 ``` 包裹）。
+
+【任务】把预算闸 BudgetGate 与编排层 Orchestrator 集成，消除「预算闸是死代码」的设计缺陷。
+
+【背景】
+当前 orchestrator.py 的 build_exec_prompt 手写裁剪（MAX_CONTEXT_ITEMS=2, MAX_ITEM_CHARS=2000, MAX_CONTEXT_CHARS=4000），而 budget.py 的 BudgetGate.trim() 方法从未被调用，是死代码。这是联调报告指出的「预算闸与编排层脱节」设计缺陷。
+
+【目标】
+让 Orchestrator 在 build_exec_prompt 的最后，用 BudgetGate.trim() 做 token 级最终兜底，保留现有的条目级裁剪（取 top N + 单条截断）。
+
+【现有代码】
+
+=== gateway/budget.py（完整，不要改这个文件）===
+class BudgetGate:
+    def __init__(self, input_budget=4000, output_budget=512):
+        self.input_budget = input_budget
+        self.output_budget = output_budget
+        self._output_consumed = 0
+
+    def estimate_tokens(self, text):
+        return int(len(text) * 0.6)
+
+    def check(self, input_text):
+        estimated = self.estimate_tokens(input_text)
+        if estimated > self.input_budget:
+            return False
+        return True
+
+    def trim(self, input_text):
+        estimated = self.estimate_tokens(input_text)
+        if estimated <= self.input_budget:
+            return input_text
+        else:
+            max_chars = int(self.input_budget / 0.6)
+            return input_text[:max_chars]
+
+    def charge(self, text):
+        consumed = self.estimate_tokens(text)
+        total_output = self._output_consumed + consumed
+        if total_output > self.output_budget:
+            return False
+        self._output_consumed = total_output
+        return True
+
+=== gateway/orchestrator.py（当前，请基于它输出修改后的完整文件）===
+from typing import List, Any, Tuple
+
+class Orchestrator:
+    SYSTEM_EXEC = "你是一个专业的任务执行助手，请根据用户指令和上下文信息，生成精炼、准确的结论。"
+    SYSTEM_REVIEW = "你是一个严谨的复核助手，请检查以下内容是否准确、逻辑是否通顺，并输出最终确认版本。"
+    SYSTEM_APPROVE = "你是审批员。判断给定的候选知识是否有价值并值得沉淀，只输出一行结论'有价值'或'无价值'，若'有价值'另起一行输出标题，再一行输出逗号分隔的标签。"
+
+    def __init__(self, exec_inference, review_inference, molbase_client, router):
+        self.exec_inference = exec_inference
+        self.review_inference = review_inference
+        self.molbase_client = molbase_client
+        self.router = router
+
+    MAX_CONTEXT_ITEMS = 2
+    MAX_ITEM_CHARS = 2000
+    MAX_CONTEXT_CHARS = 4000
+
+    def build_exec_prompt(self, pipeline, query, retrieved) -> str:
+        items = []
+        if isinstance(retrieved, dict):
+            items = retrieved.get("results", [])
+        elif retrieved:
+            items = list(retrieved)
+
+        context_items = []
+        total = 0
+        for item in items[:self.MAX_CONTEXT_ITEMS]:
+            text = item["content"] if isinstance(item, dict) and "content" in item else str(item)
+            text = (text or "")[:self.MAX_ITEM_CHARS]
+            if total + len(text) > self.MAX_CONTEXT_CHARS:
+                text = text[:self.MAX_CONTEXT_CHARS - total]
+            if text:
+                context_items.append(text)
+                total += len(text)
+            if total >= self.MAX_CONTEXT_CHARS:
+                break
+
+        context_str = "\n".join(context_items) if context_items else "无相关上下文信息。"
+        prompt = f"任务类型：{pipeline}\n用户查询：{query}\n参考上下文：\n{context_str}\n\n请基于以上信息生成回答。"
+        return prompt
+
+    def execute(self, pipeline, query, retrieved) -> str:
+        prompt = self.build_exec_prompt(pipeline, query, retrieved)
+        result = self.exec_inference.chat(self.SYSTEM_EXEC, prompt, num_predict=512)
+        return result
+
+    def review(self, content, query) -> str:
+        prompt = f"待复核内容：{content}\n原始查询：{query}\n\n请复核上述内容并输出最终版本。"
+        result = self.review_inference.chat(self.SYSTEM_REVIEW, prompt, num_predict=512)
+        return result
+
+    def approve_and_writeback(self, entry_id, content) -> bool:
+        prompt = f"候选知识：\n{content}\n\n请判断是否有价值。"
+        response = self.review_inference.chat(self.SYSTEM_APPROVE, prompt, num_predict=256)
+        lines = response.strip().split("\n")
+        valuable = False
+        title = entry_id
+        tags = []
+        first_line = lines[0].strip()
+        if first_line == "有价值":
+            valuable = True
+            if len(lines) > 1:
+                for line in lines[1:]:
+                    if line.strip():
+                        title = line.strip()
+                        break
+            tag_line = ""
+            for line in lines:
+                if "标签" in line or "," in line:
+                    tag_line = line
+                    break
+            if tag_line:
+                if "标签：" in tag_line:
+                    tag_content = tag_line.split("标签：", 1)[1]
+                else:
+                    tag_content = tag_line
+                tags = [t.strip() for t in tag_content.split(",") if t.strip()]
+        if valuable:
+            self.molbase_client.ingest(entry_id, title, content, tags)
+            return True
+        return False
+
+    def run(self, query, session_id=None) -> Tuple[str, str]:
+        pipeline, retrieved = self.router.route(query)
+        final_content = self.execute(pipeline, query, retrieved)
+        reviewed_content = self.review(final_content, query)
+        return (reviewed_content, pipeline)
+
+=== gateway/server.py 的 run() 相关片段（当前）===
+    budget_gate = BudgetGate(TOKEN_BUDGET_INPUT, TOKEN_BUDGET_OUTPUT)
+    confidence_gate = ConfidenceGate(CONFIDENCE_LOW, CONFIDENCE_HIGH, review_inf)
+    flywheel = Flywheel(exec_inf, review_inf, molbase_client, IDLE_TIMEOUT)
+    ...
+    orchestrator = Orchestrator(exec_inf, review_inf, molbase_client, router)
+
+【精确改动要求】
+1. orchestrator.py 的 __init__ 增加可选参数 budget=None（放在 router 之后），并保存为 self.budget。
+2. build_exec_prompt 在返回 prompt 之前，若 self.budget 不为 None，则调用 self.budget.trim(prompt) 做最终 token 兜底。
+3. 其余方法（execute/review/approve_and_writeback/run）保持不变。
+4. server.py 的 run() 中，把 orchestrator 的构造改成传入 budget_gate：Orchestrator(exec_inf, review_inf, molbase_client, router, budget_gate)。注意：budget_gate 必须在 orchestrator 之前定义（当前代码顺序是 budget_gate 定义在 orchestrator 之后，需要把 budget_gate 的创建移到 orchestrator 创建之前）。
+
+【输出格式】
+1. 先输出完整的 gateway/orchestrator.py 文件内容，以一行 "====FILE:orchestrator.py" 开头。
+2. 再输出 gateway/server.py 修改后的完整文件内容，以一行 "====FILE:server.py" 开头。
+两个文件之间用分隔行区分，不要输出任何其它文字。
+
+【验收清单 AC】
+AC1: orchestrator.py 的 __init__ 签名为 (self, exec_inference, review_inference, molbase_client, router, budget=None)，且 self.budget 被赋值。
+AC2: build_exec_prompt 返回前有 budget.trim 兜底调用（若 budget 非 None）。
+AC3: server.py 中 budget_gate 在 orchestrator 之前创建，且 Orchestrator(...) 构造传入了 budget_gate 作为第 5 个参数。
+AC4: 两个文件 import 的模块保持不变，不引入第三方库，不引入 flask。
+AC5: 代码可被 python -m py_compile 通过。

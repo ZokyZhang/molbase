@@ -1,0 +1,65 @@
+你是纯执行器，只输出代码，不输出解释、不输出 markdown 代码块标记（不要 ``` 包裹）。
+
+【任务】编写 MolBase 底座的「契约端点参考实现」contract_endpoints.py，补齐协议契约里缺失的 10 个端点。这是 P3 底座补接口的补丁代码，明天部署到虚拟机 MolBase 后与现有 query/ingest/feedback/harvest/tooltrace 一起提供完整 14 接口。
+
+【背景】
+MolBase 底座当前只实现 5 个核心端点（/query /ingest/knowledge /feedback /harvest /tooltrace），协议契约（docs/协议契约.md）里定义的另外 10 个端点 404 未实现。本文件补齐这 10 个。
+
+【硬约束】
+1. 只用 Python 3.13 标准库：sqlite3、json、http.server、time、threading、urllib.parse 等，禁止任何第三方库（禁止 flask、禁止 requests）。
+2. 零依赖，自包含单文件，既能独立运行（python contract_endpoints.py 起一个 HTTP 服务），也能被 import（供 MolBase 的 server 挂载路由）。
+3. 数据库用 sqlite3，库文件路径硬编码为 "molbase_contract.db"（与脚本同目录）。
+4. 统一返回信封：{"code": 0, "data": ..., "error": None} 成功；{"code": <非0>, "data": None, "error": "<消息>"} 失败。错误码：0=成功, 400=参数错误, 404=不存在, 409=冲突, 500=内部错误。
+5. 每个方法都有中文 docstring 注释。
+
+【10 个端点与 schema】
+
+知识存储（3 个）：
+1. get(entry_id: str) -> dict：返回 {"entry_id","title","content","tags","created_at","updated_at"}；不存在返回 404。
+2. update(entry_id: str, fields: dict) -> dict：fields 允许 {"title","content","tags"} 任意子集，更新并刷新 updated_at；不存在返回 404。
+3. delete(entry_id: str) -> dict：删除条目，返回 {"deleted": entry_id}；不存在返回 404。
+
+记忆存储（3 个）：
+4. memory_put(mem_type: str, session_id: str, content: str, meta: dict=None) -> dict：写入一条记忆，自动生成 mem_id（形如 "mem_<时间戳>_<自增>"），返回 {"mem_id", "mem_type", "session_id", "created_at"}。
+5. memory_get(mem_id: str) -> dict：返回 {"mem_id","mem_type","session_id","content","meta","created_at"}；不存在返回 404。
+6. memory_search(query: str, mem_type: str=None, top_k: int=5) -> dict：按 content 做 LIKE 关键词匹配（query 分词按空格拆，任一命中即算，命中数越多分越高），可选 mem_type 过滤，返回 {"results": [ {mem_id,mem_type,session_id,content,score} ]}（按 score 降序，最多 top_k 条）。
+
+树网结构（3 个）：
+7. graph_add_edge(from_id: str, to_id: str, relation: str="related", weight: float=1.0) -> dict：加一条边，返回 {"from_id","to_id","relation","weight"}；若已存在相同 (from_id,to_id,relation) 则 409 冲突。
+8. graph_remove_edge(from_id: str, to_id: str, relation: str=None) -> dict：删边，返回 {"removed": <条数>}；relation 为 None 时删除该两节点间所有边。
+9. graph_neighbors(node_id: str, relation: str=None) -> dict：返回 {"neighbors": [ {"node_id","relation","weight"} ]}，返回所有 from_id==node_id 的边指向的邻居；relation 非 None 时过滤。
+
+观测（1 个）：
+10. metrics() -> dict：返回 {"entries": <条目数>, "memories": <记忆数>, "graph_edges": <边数>, "query_count": <累计查询次数>, "uptime_seconds": <服务启动至今秒数>}。每次 get 或 memory_search 被调用时 query_count 自增 1。
+
+【表结构（初始化时建表，IF NOT EXISTS）】
+- entries(entry_id TEXT PRIMARY KEY, title TEXT, content TEXT, tags TEXT, created_at REAL, updated_at REAL)  — tags 用逗号分隔的字符串存储，返回时转成 list。
+- memories(mem_id TEXT PRIMARY KEY, mem_type TEXT, session_id TEXT, content TEXT, meta TEXT, created_at REAL)  — meta 用 json.dumps 存字符串，返回时 json.loads 转 dict。
+- graph_edges(id INTEGER PRIMARY KEY AUTOINCREMENT, from_id TEXT, to_id TEXT, relation TEXT, weight REAL, UNIQUE(from_id,to_id,relation))。
+
+【HTTP 挂载（若独立运行）】
+用 http.server.BaseHTTPRequestHandler 实现，POST 路由：
+- POST /get -> {"entry_id": ...}
+- POST /update -> {"entry_id": ..., "fields": ...}
+- POST /delete -> {"entry_id": ...}
+- POST /memory/put -> {...}
+- POST /memory/get -> {...}
+- POST /memory/search -> {...}
+- POST /graph/add_edge -> {...}
+- POST /graph/remove_edge -> {...}
+- POST /graph/neighbors -> {...}
+- POST /metrics -> {}
+- GET /health -> {"status": "alive"}
+请求体解析失败返回 {"code":400,...}。端口硬编码 8083。用 if/elif 判断 self.path，禁止用 flask 装饰器。
+
+【输出格式】
+只输出一个文件，以一行 "====FILE:contract_endpoints.py" 开头，然后是完整 Python 代码，到文件结束。不要任何其它文字。
+
+【验收清单 AC】
+AC1: 只用标准库 import（sqlite3/json/http.server/time/threading/urllib.parse/argparse 等），无第三方库。
+AC2: 含 ContractEndpoints 类，10 个端点方法齐全（get/update/delete/memory_put/memory_get/memory_search/graph_add_edge/graph_remove_edge/graph_neighbors/metrics）。
+AC3: 每个方法返回统一信封 {"code","data","error"}。
+AC4: 建表语句含 entries/memories/graph_edges 三张表，字段与上面一致。
+AC5: 独立运行入口 __main__ 起 http.server 服务（端口 8083），do_GET /health、do_POST 10 个路由用 if/elif 实现。
+AC6: python -m py_compile 通过。
+AC7: tags 存字符串返回 list；meta 存 json 字符串返回 dict。

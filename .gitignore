@@ -1,0 +1,27 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# ---- 运行时产物（SQLite 契约库在启动时自动重建，不入库）----
+*.db
+*.sqlite
+*.sqlite3
+
+# ---- WorkBuddy 工作区内部数据 ----
+.workbuddy/
+
+# ---- 日志与临时文件 ----
+*.log
+*.tmp
+
+# ---- 操作系统 ----
+.DS_Store
+Thumbs.db
+desktop.ini
